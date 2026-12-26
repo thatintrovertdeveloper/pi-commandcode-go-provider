@@ -1,9 +1,29 @@
 import { resolveApiKey } from "./auth.js";
+import { readJsonCapped } from "./http.js";
 import { isRecord } from "./types.js";
 import { getCliVersion } from "./version.js";
 
 const BASE_URL = "https://api.commandcode.ai";
 const TIMEOUT_MS = 15_000;
+const MAX_JSON_BYTES = 1024 * 1024;
+
+/** Finite, non-negative USD/count amount; anything else ($Infinity, negatives, strings) is unknown. */
+function amountOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Adds one calendar month in UTC, clamping the day to the target month's
+ * last day (Jan 31 → Feb 28) instead of overflowing into March.
+ */
+export function addOneMonthClamped(date: Date): Date {
+  const result = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1, date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds(), date.getUTCMilliseconds()));
+  const targetMonth = date.getUTCMonth() + 1;
+  result.setUTCMonth(targetMonth);
+  const lastDay = new Date(Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)).getUTCDate();
+  result.setUTCDate(Math.min(date.getUTCDate(), lastDay));
+  return result;
+}
 
 export interface QuotaInfo {
   email?: string;
@@ -35,8 +55,8 @@ export interface UsageSummary {
   totalTokens: number;
   totalTokensIn: number;
   totalTokensOut: number;
-  /** Spend billed to monthly credits, USD — the "Monthly Limit" numerator. */
-  totalMonthlyCredits: number;
+  /** Spend billed to monthly credits, USD — the "Monthly Limit" numerator. Unknown when upstream omits it. */
+  totalMonthlyCredits?: number;
   totalPurchasedCredits: number;
   totalFreeCredits: number;
   totalCost?: number;
@@ -53,12 +73,15 @@ export interface UsageOverview {
   monthlyGrant?: number;
 }
 
-/** Upstream sends epoch milliseconds; accept ISO strings too. */
+/** Upstream sends epoch milliseconds; accept ISO strings too. Always returns a normalized ISO string or undefined. */
 function normalizeResetAt(value: unknown): string | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
     return new Date(value).toISOString();
   }
-  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "string" && value.length > 0) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
   return undefined;
 }
 
@@ -80,7 +103,7 @@ async function fetchAlphaJson(path: string, apiKeyOverride?: string): Promise<Re
     });
 
     if (!res.ok) return undefined;
-    const data: unknown = await res.json();
+    const data: unknown = await readJsonCapped(res, MAX_JSON_BYTES);
     return isRecord(data) ? data : undefined;
   } catch {
     return undefined;
@@ -99,9 +122,12 @@ export async function fetchQuota(apiKeyOverride?: string): Promise<QuotaInfo | u
   // credits are add-on balances on top.
   const credits = isRecord(data.credits) ? data.credits : undefined;
   if (credits) {
-    if (typeof credits.monthlyCredits === "number") info.creditsRemaining = credits.monthlyCredits;
-    if (typeof credits.purchasedCredits === "number") info.purchasedCredits = credits.purchasedCredits;
-    if (typeof credits.freeCredits === "number") info.freeCredits = credits.freeCredits;
+    const monthly = amountOrUndefined(credits.monthlyCredits);
+    if (monthly !== undefined) info.creditsRemaining = monthly;
+    const purchased = amountOrUndefined(credits.purchasedCredits);
+    if (purchased !== undefined) info.purchasedCredits = purchased;
+    const free = amountOrUndefined(credits.freeCredits);
+    if (free !== undefined) info.freeCredits = free;
     if (credits.belowThreshold === true) info.belowThreshold = true;
   }
 
@@ -114,8 +140,8 @@ export async function fetchQuota(apiKeyOverride?: string): Promise<QuotaInfo | u
     (isRecord(data.fiveHour) ? data.fiveHour : undefined);
   if (fiveHour) {
     info.fiveHourWindow = {
-      used: typeof fiveHour.used === "number" ? fiveHour.used : 0,
-      cap: typeof fiveHour.cap === "number" ? fiveHour.cap : 0,
+      used: amountOrUndefined(fiveHour.used) ?? 0,
+      cap: amountOrUndefined(fiveHour.cap) ?? 0,
       resetAt: normalizeResetAt(fiveHour.resetAt),
     };
   }
@@ -126,8 +152,8 @@ export async function fetchQuota(apiKeyOverride?: string): Promise<QuotaInfo | u
     (isRecord(data.week) ? data.week : undefined);
   if (weekly) {
     info.weeklyWindow = {
-      used: typeof weekly.used === "number" ? weekly.used : 0,
-      cap: typeof weekly.cap === "number" ? weekly.cap : 0,
+      used: amountOrUndefined(weekly.used) ?? 0,
+      cap: amountOrUndefined(weekly.cap) ?? 0,
       resetAt: normalizeResetAt(weekly.resetAt),
     };
   }
@@ -139,8 +165,7 @@ export async function fetchUsageSummary(apiKeyOverride?: string): Promise<UsageS
   const data = await fetchAlphaJson("/alpha/usage/summary", apiKeyOverride);
   if (!data) return undefined;
 
-  const num = (value: unknown): number | undefined =>
-    typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  const num = amountOrUndefined;
 
   const totalRuns = num(data.totalCount);
   const totalTokens = num(data.totalTokens);
@@ -154,7 +179,8 @@ export async function fetchUsageSummary(apiKeyOverride?: string): Promise<UsageS
     totalTokens: totalTokens ?? 0,
     totalTokensIn: num(data.totalTokensIn) ?? 0,
     totalTokensOut: num(data.totalTokensOut) ?? 0,
-    totalMonthlyCredits: num(data.totalMonthlyCredits) ?? num(data.totalCost) ?? 0,
+    // No totalCost fallback: that is all-credits spend, not monthly-credit spend.
+    totalMonthlyCredits: num(data.totalMonthlyCredits),
     totalPurchasedCredits: num(data.totalPurchasedCredits) ?? 0,
     totalFreeCredits: num(data.totalFreeCredits) ?? 0,
     totalCost: num(data.totalCost),
@@ -173,7 +199,7 @@ export async function fetchUsageOverview(apiKeyOverride?: string): Promise<Usage
   const overview: UsageOverview = { summary };
   if (quota) {
     overview.quota = quota;
-    if (quota.creditsRemaining !== undefined) {
+    if (quota.creditsRemaining !== undefined && summary.totalMonthlyCredits !== undefined) {
       overview.monthlyGrant = quota.creditsRemaining + summary.totalMonthlyCredits;
     }
   }

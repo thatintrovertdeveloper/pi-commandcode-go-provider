@@ -132,4 +132,42 @@ describe("commandCodeUsageProvider", () => {
     ) => Promise<Response>;
     expect(PROVIDER.fetchUsage({ ...BASE_PARAMS }, { fetch: fetchImpl } as never)).rejects.toThrow("401");
   });
+
+  test("does not send the API key to a non-allowlisted baseUrl origin", async () => {
+    const seen: string[] = [];
+    const fetchImpl = (async (u: string) => {
+      seen.push(u);
+      const body = u.includes("whoami") ? WHOAMI : u.includes("credits") ? CREDITS : SUMMARY;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as (url: string, init?: unknown) => Promise<Response>;
+    const report = await PROVIDER.fetchUsage(
+      { ...BASE_PARAMS, baseUrl: "http://evil.example/alpha/generate" },
+      { fetch: fetchImpl } as never,
+    );
+    expect(report).not.toBeNull();
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((u) => u.startsWith("https://api.commandcode.ai"))).toBe(true);
+  });
+
+  test("omits the monthly limit when the monthly balance is unknown (no fabricated 0)", async () => {
+    const creditsNoMonthly = {
+      credits: { purchasedCredits: 1.5, freeCredits: 0 },
+      windowLimits: CREDITS.windowLimits,
+    };
+    const report = await run({ whoami: WHOAMI, "billing/credits": creditsNoMonthly, "usage/summary": SUMMARY });
+    expect(report).not.toBeNull();
+    expect(report!.limits.map((limit) => limit.id)).toEqual(["commandcode:5h", "commandcode:7d"]);
+  });
+
+  test("monthly reset clamps Jan 31 to Feb 28 instead of overflowing to March", async () => {
+    const summary = { ...SUMMARY, periodStart: "2026-01-31T11:41:09.000Z" };
+    const report = await run({ whoami: WHOAMI, "billing/credits": CREDITS, "usage/summary": summary });
+    expect(report).not.toBeNull();
+    const monthly = report!.limits.find((limit) => limit.id.endsWith(":monthly"));
+    expect(monthly).toBeDefined();
+    expect(monthly!.window!.resetsAt).toBe(new Date("2026-02-28T11:41:09.000Z").getTime());
+  });
 });

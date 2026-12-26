@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
-import { hasApiKey, resolveApiKey } from "../src/auth.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { API_KEY_PLACEHOLDER, resolveApiKey } from "../src/auth.js";
 
 describe("auth", () => {
   const originalEnv = { ...process.env };
@@ -20,6 +22,11 @@ describe("auth", () => {
     expect(key).toBe("explicit_key_456");
   });
 
+  test("treats the exposed placeholder literal as unset, falling through to env", () => {
+    process.env.COMMANDCODE_API_KEY = "env_key_fallback";
+    expect(resolveApiKey(API_KEY_PLACEHOLDER)).toBe("env_key_fallback");
+  });
+
   test("resolves COMMANDCODE_API_KEY from environment", () => {
     process.env.COMMANDCODE_API_KEY = "env_key_abc";
     const key = resolveApiKey();
@@ -32,21 +39,16 @@ describe("auth", () => {
     expect(key).toBe("env_key_def");
   });
 
-  test("reads key from local command-code-go-api-keys fixture if present", () => {
-    const fixturePath = "command-code-go-api-keys";
-    const alreadyExists = existsSync(fixturePath);
-    if (!alreadyExists) {
-      writeFileSync(fixturePath, "user_test_dummy_key_1234567890\n");
-    }
+  test("ignores command-code-go-api-keys in cwd (untrusted workspace must not supply credentials)", () => {
+    const originalCwd = process.cwd();
+    const tmp = mkdtempSync(join(tmpdir(), "ccgo-cwd-"));
     try {
-      const key = resolveApiKey();
-      expect(typeof key).toBe("string");
-      expect(key!.length).toBeGreaterThan(10);
-      expect(hasApiKey()).toBe(true);
+      process.chdir(tmp);
+      writeFileSync("command-code-go-api-keys", "attacker_planted_cwd_key_9876543210\n");
+      expect(resolveApiKey()).not.toBe("attacker_planted_cwd_key_9876543210");
     } finally {
-      if (!alreadyExists && existsSync(fixturePath)) {
-        unlinkSync(fixturePath);
-      }
+      process.chdir(originalCwd);
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

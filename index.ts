@@ -6,7 +6,7 @@
  * with live auto-updating and without requiring the $15/mo Provider API.
  */
 
-import { hasApiKey, resolveApiKey } from "./src/auth.js";
+import { API_KEY_PLACEHOLDER, hasApiKey, resolveApiKey } from "./src/auth.js";
 import { preferredCompactionModelId, registerCatalogModels } from "./src/catalog.js";
 import {
   hasCachedCatalog,
@@ -15,7 +15,7 @@ import {
   type RefreshCatalogResult,
 } from "./src/dynamic-catalog.js";
 import { clampMaxTokens } from "./src/protocol.js";
-import { fetchUsageOverview } from "./src/quota.js";
+import { addOneMonthClamped, fetchUsageOverview } from "./src/quota.js";
 import { autoUpdateEnabled, selfUpdate, type UpdateResult } from "./src/self-update.js";
 import { streamCommandCodeGo } from "./src/stream.js";
 import type {
@@ -43,7 +43,8 @@ function formatTokens(n: number): string {
 
 function formatCountdown(iso: string): string {
   const ms = new Date(iso).getTime() - Date.now();
-  if (!Number.isFinite(ms)) return iso;
+  // Never echo the raw upstream string back into the UI (ANSI/control injection).
+  if (!Number.isFinite(ms)) return "unknown";
   if (ms <= 0) return "now";
   const minutes = Math.round(ms / 60_000);
   const days = Math.floor(minutes / 1440);
@@ -63,12 +64,14 @@ function toProviderModelConfig(
     name: model.name,
     api: PROVIDER_API,
     reasoning: model.reasoning,
-    thinking: model.thinking,
-    thinkingLevelMap: model.thinkingLevelMap,
+    // Clone nested objects: the host receives its own copies and cannot
+    // mutate catalog/registry state through the provider config.
+    thinking: model.thinking ? structuredClone(model.thinking) : model.thinking,
+    thinkingLevelMap: model.thinkingLevelMap ? structuredClone(model.thinkingLevelMap) : model.thinkingLevelMap,
     input: model.input ? [...model.input] : ["text"],
     contextWindow: model.contextWindow,
     maxTokens: clampMaxTokens(model.maxTokens),
-    cost: model.cost,
+    cost: structuredClone(model.cost),
     compactionModel: compactionModelRef,
   };
 }
@@ -106,7 +109,7 @@ function registryMatchesCatalog(ctx: ExtensionContext, models: readonly CommandC
 }
 
 export interface CreateProviderConfigOptions {
-  refreshCatalog?: (force?: boolean) => Promise<RefreshCatalogResult>;
+  refreshCatalog?: (force?: boolean, opts?: { signal?: AbortSignal }) => Promise<RefreshCatalogResult>;
   consumePendingSyncModels?: () => readonly CommandCodeGoModel[] | undefined;
 }
 
@@ -117,12 +120,12 @@ export function createProviderConfig(
   registerCatalogModels(initialCatalog);
   const initialModels = toProviderModels(initialCatalog);
   const apiKey = resolveApiKey();
-  const refresh = options.refreshCatalog ?? ((force?: boolean) => refreshCatalog(force));
+  const refresh = options.refreshCatalog ?? ((force?: boolean, opts?: { signal?: AbortSignal }) => refreshCatalog(force, opts));
 
   return {
     name: PROVIDER_NAME,
     baseUrl: GATEWAY_BASE_URL,
-    apiKey: apiKey ?? "COMMANDCODE_API_KEY",
+    apiKey: apiKey ?? API_KEY_PLACEHOLDER,
     api: PROVIDER_API,
     // No `usage` here: registering one synthesizes a reportable account from
     // this config's apiKey and the dashboard renders the same data twice —
@@ -155,11 +158,15 @@ export function createProviderConfig(
           message: "Paste your Command Code Go API key (starts with user_...):",
         });
         const key = raw.trim();
-        if (!key) throw new Error("No API key provided");
+        if (!/^[A-Za-z0-9_-]{8,}$/.test(key)) {
+          throw new Error("Invalid API key format (expected a single token of at least 8 characters)");
+        }
         return {
           refresh: key,
           access: key,
-          expires: Date.now() + 10 * 365 * 24 * 60 * 60 * 1000,
+          // API keys are long-lived but not irrevocable: re-login yearly
+          // instead of minting a 10-year credential record.
+          expires: Date.now() + 365 * 24 * 60 * 60 * 1000,
         };
       },
       refreshToken: async (credentials) => credentials,
@@ -170,8 +177,8 @@ export function createProviderConfig(
 
 export interface ExtensionDeps {
   loadCachedCatalog?: () => CommandCodeGoModel[];
-  refreshCatalog?: (force?: boolean) => Promise<RefreshCatalogResult>;
-  refreshCliVersion?: (force?: boolean) => Promise<string>;
+  refreshCatalog?: (force?: boolean, opts?: { signal?: AbortSignal }) => Promise<RefreshCatalogResult>;
+  refreshCliVersion?: (force?: boolean, opts?: { signal?: AbortSignal }) => Promise<string>;
   selfUpdate?: () => Promise<UpdateResult>;
   autoUpdateEnabled?: () => boolean;
   onBackgroundSyncComplete?: (task: Promise<void>) => void;
@@ -179,8 +186,8 @@ export interface ExtensionDeps {
 
 export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: ExtensionDeps = {}): void {
   const doLoadCachedCatalog = deps.loadCachedCatalog ?? (() => loadCachedCatalog());
-  const doRefreshCatalog = deps.refreshCatalog ?? ((force?: boolean) => refreshCatalog(force));
-  const doRefreshCliVersion = deps.refreshCliVersion ?? ((force?: boolean) => refreshCliVersion(force));
+  const doRefreshCatalog = deps.refreshCatalog ?? ((force?: boolean, opts?: { signal?: AbortSignal }) => refreshCatalog(force, opts));
+  const doRefreshCliVersion = deps.refreshCliVersion ?? ((force?: boolean, opts?: { signal?: AbortSignal }) => refreshCliVersion(force, opts));
   const doSelfUpdate = deps.selfUpdate ?? (() => selfUpdate());
   const doAutoUpdateEnabled = deps.autoUpdateEnabled ?? (() => autoUpdateEnabled());
 
@@ -213,7 +220,9 @@ export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: Extension
       try {
         await ctx.modelRegistry.refreshDiscoverableProviders([PROVIDER_ID], "online");
       } finally {
-        pendingSyncModels = undefined;
+        // Only clear our own handoff: an overlapping sync may have installed
+        // a newer pending catalog while this one was in flight.
+        if (pendingSyncModels === models) pendingSyncModels = undefined;
       }
     }
   };
@@ -224,8 +233,10 @@ export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: Extension
   // Override the built-in `commandcode` usage fetcher so omp's native `/usage`
   // dashboard renders the monthly limit (built-in only shows 5h/weekly/balance).
   // Models for that id stay hidden via `disabledProviders`; only usage is overridden.
-  // Set COMMANDCODE_GO_BUILTIN_USAGE=0 to leave the built-in `commandcode` usage fetcher untouched.
-  if (process.env.COMMANDCODE_GO_BUILTIN_USAGE !== "0") {
+  // Opt-in: set COMMANDCODE_GO_BUILTIN_USAGE=1 to override the built-in
+  // `commandcode` usage fetcher. Default off: never silently replace a
+  // built-in fetcher the user did not ask to replace.
+  if (process.env.COMMANDCODE_GO_BUILTIN_USAGE === "1") {
     pi.registerProvider(COMMANDCODE_BUILTIN_ID, {
       usage: commandCodeUsageProvider(COMMANDCODE_BUILTIN_ID),
     });
@@ -300,8 +311,7 @@ export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: Extension
         if (summary.periodStart) {
           const d = new Date(summary.periodStart);
           if (!Number.isNaN(d.getTime())) {
-            d.setMonth(d.getMonth() + 1);
-            monthlyReset = monthDay(d.toISOString());
+            monthlyReset = monthDay(addOneMonthClamped(d).toISOString());
           }
         }
 
@@ -332,7 +342,7 @@ export function registerCommandCodeGoExtension(pi: ExtensionAPI, deps: Extension
                 quota.weeklyWindow.resetAt ? ` — resets in ${formatCountdown(quota.weeklyWindow.resetAt)}` : ""
               }`
             : undefined,
-          monthlyGrant !== undefined
+          monthlyGrant !== undefined && summary.totalMonthlyCredits !== undefined
             ? `Monthly Limit: ${pct(summary.totalMonthlyCredits, monthlyGrant)} (${usd(summary.totalMonthlyCredits)} of ${usd(monthlyGrant)})${
                 monthlyReset ? ` — resets on ${monthlyReset}` : ""
               }`
@@ -462,8 +472,8 @@ export async function bootstrapExtension(
 ): Promise<void> {
   const doHasCachedCatalog = deps.hasCachedCatalog ?? (() => hasCachedCatalog());
   const doHasCliVersionCache = deps.hasCliVersionCache ?? (() => hasCliVersionCache());
-  const doRefreshCatalog = deps.refreshCatalog ?? ((force?: boolean) => refreshCatalog(force));
-  const doRefreshCliVersion = deps.refreshCliVersion ?? ((force?: boolean) => refreshCliVersion(force));
+  const doRefreshCatalog = deps.refreshCatalog ?? ((force?: boolean, opts?: { signal?: AbortSignal }) => refreshCatalog(force, opts));
+  const doRefreshCliVersion = deps.refreshCliVersion ?? ((force?: boolean, opts?: { signal?: AbortSignal }) => refreshCliVersion(force, opts));
   const budgetMs = deps.startupTimeoutMs ?? COLD_START_SYNC_BUDGET_MS;
 
   const coldTasks: Promise<unknown>[] = [];
@@ -474,11 +484,16 @@ export async function bootstrapExtension(
     coldTasks.push(doRefreshCatalog(false).catch(() => {}));
   }
 
+  let coldSettled = coldTasks.length === 0;
+  const coldAll = Promise.all(coldTasks).then(() => {
+    coldSettled = true;
+  });
+
   if (coldTasks.length > 0 && budgetMs > 0) {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        Promise.all(coldTasks),
+        coldAll,
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, budgetMs);
           timer.unref?.();
@@ -490,6 +505,24 @@ export async function bootstrapExtension(
   }
 
   registerCommandCodeGoExtension(pi, deps);
+
+  // Budget expired but cold fetches still in flight: we registered the bundled
+  // catalog to unblock startup. When the fetches land, re-register with the
+  // live catalog so the host does not stay on bundled models until the next
+  // session_start sync (which only syncs on detected drift).
+  if (!coldSettled && coldTasks.length > 0) {
+    void coldAll.then(() => {
+      try {
+        const models = deps.loadCachedCatalog?.() ?? loadCachedCatalog();
+        pi.registerProvider(
+          PROVIDER_ID,
+          createProviderConfig(models, { refreshCatalog: doRefreshCatalog })
+        );
+      } catch {
+        // Host went away mid-bootstrap; session_start sync will reconcile.
+      }
+    });
+  }
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {

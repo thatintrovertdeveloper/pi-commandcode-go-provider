@@ -16,7 +16,12 @@
  * with the same name").
  */
 
+import { readJsonCapped } from "./http.js";
+import { addOneMonthClamped } from "./quota.js";
 import { isRecord } from "./types.js";
+
+/** Hard cap on usage-endpoint JSON bodies (defense against hostile/buggy upstream). */
+const MAX_JSON_BYTES = 1024 * 1024;
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -94,10 +99,11 @@ export interface UsageProvider {
 
 const DEFAULT_ORIGIN = "https://api.commandcode.ai";
 /** Bumped past the built-in fetcher (no cacheVersion) so cached built-in reports never cross over. */
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 
+/** Finite, non-negative amount; negatives and non-finite values are unknown. */
 function finiteNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -119,11 +125,22 @@ function usageStatus(usedFraction: number | undefined): UsageStatus {
 	return "ok";
 }
 
-/** `https://host/alpha/generate` → `https://host`; unparseable overrides fall back to the default. */
+/**
+ * `https://host/alpha/generate` → `https://host`. The Authorization header is
+ * sent to this origin, so only the real gateway host over HTTPS (or localhost
+ * for development) is honored; anything else falls back to the default.
+ */
 function resolveOrigin(baseUrl: string | undefined): string {
 	if (baseUrl) {
 		try {
-			return new URL(baseUrl).origin;
+			const url = new URL(baseUrl);
+			const host = url.hostname;
+			if (
+				url.protocol === "https:" &&
+				(host === "api.commandcode.ai" || host === "localhost" || host === "127.0.0.1")
+			) {
+				return url.origin;
+			}
 		} catch {
 			// fall through to default
 		}
@@ -150,7 +167,7 @@ async function getJson(
 			ctx.logger?.warn?.("Command Code usage fetch failed", { url, status: response.status });
 			return null;
 		}
-		const json: unknown = await response.json();
+		const json: unknown = await readJsonCapped(response, MAX_JSON_BYTES);
 		if (!isRecord(json)) return null;
 		return isRecord(json.data) ? json.data : json;
 	} catch (error) {
@@ -229,8 +246,7 @@ function buildMonthlyLimit(
 	if (periodStart) {
 		const start = new Date(periodStart);
 		if (!Number.isNaN(start.getTime())) {
-			start.setMonth(start.getMonth() + 1);
-			resetsAt = start.getTime();
+			resetsAt = addOneMonthClamped(start).getTime();
 		}
 	}
 
@@ -283,7 +299,9 @@ async function fetchCommandCodeUsage(
 	const purchased = finiteNumber(credits.purchasedCredits);
 	const free = finiteNumber(credits.freeCredits);
 	if (monthly === undefined && purchased === undefined && free === undefined) return null;
-	const creditsRemaining = monthly ?? 0;
+	// Unknown monthly balance stays unknown: fabricating 0 would invent a
+	// 100%-used monthly limit. buildMonthlyLimit skips the limit when undefined.
+	const creditsRemaining = monthly;
 
 	const limits: UsageLimit[] = [];
 	const windowLimits = isRecord(creditsBody.windowLimits) ? creditsBody.windowLimits : undefined;

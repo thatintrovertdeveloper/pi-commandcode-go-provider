@@ -225,4 +225,21 @@ describe("dynamic catalog", () => {
     expect(r1.models.map((m) => m.id)).toEqual(["tinsel-alpha-free"]);
     expect(r2.models.map((m) => m.id)).toEqual(["tinsel-alpha-free"]);
   });
+
+  test("poisoned cache entries (numeric wireId, bad cost) are rejected without throwing", () => {
+    const cachePath = makeTempCachePath();
+    const poisoned = {
+      ...(makeModel("poison-model") as unknown as Record<string, unknown>),
+      wireId: 123,
+    };
+    const badCost = {
+      ...(makeModel("bad-cost-model") as unknown as Record<string, unknown>),
+      cost: { input: "free", output: 0.2, cacheRead: 0, cacheWrite: 0 },
+    };
+    writeFileSync(cachePath, JSON.stringify({ version: CATALOG_CACHE_VERSION, models: [poisoned, badCost] }));
+    expect(() => loadCachedCatalog(cachePath)).not.toThrow();
+    const models = loadCachedCatalog(cachePath);
+    expect(models.map((m) => m.id)).not.toContain("poison-model");
+    expect(models.map((m) => m.id)).not.toContain("bad-cost-model");
+  });
 });

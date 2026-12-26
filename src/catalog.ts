@@ -14,12 +14,27 @@ const DEFAULT_THINKING_LEVEL_MAP: ThinkingLevelMap = {
 
 const STANDARD_EFFORTS: readonly string[] = ["off", "low", "medium", "high", "xhigh", "max"];
 
+/** Deep-freezes a plain-data model object so registry entries cannot be mutated in place. */
+function freezeModelClone<T extends object>(value: T): T {
+  const clone = structuredClone(value);
+  const freezeDeep = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    for (const child of Object.values(node)) freezeDeep(child);
+    Object.freeze(node);
+  };
+  freezeDeep(clone);
+  return clone;
+}
+
 /**
  * Bundled offline fallback catalog (`src/generated-catalog.ts`).
  * At runtime, `src/dynamic-catalog.ts` auto-fetches the live Go-plan catalog
  * directly from Command Code's public catalog endpoint.
+ * Frozen clones: callers can never mutate the shared bundled catalog.
  */
-export const COMMAND_CODE_GO_MODELS: CommandCodeGoModel[] = GENERATED_MODELS;
+export const COMMAND_CODE_GO_MODELS: CommandCodeGoModel[] = Object.freeze(
+  GENERATED_MODELS.map((model) => freezeModelClone(model))
+) as CommandCodeGoModel[];
 
 function normalizeModelId(id: string): string {
   return cleanModelId(id);
@@ -34,10 +49,21 @@ const MODELS_BY_NORMALIZED = new Map<string, CommandCodeGoModel>();
  * context window, efforts) so runtime auto-updates take effect immediately.
  */
 export function registerCatalogModels(models: readonly CommandCodeGoModel[]): void {
+  // Rebuild-and-swap: a refresh replaces the registry wholesale so delisted
+  // models/aliases stop resolving instead of lingering until restart.
+  MODELS_BY_ID.clear();
+  MODELS_BY_NORMALIZED.clear();
   const primaryIds = new Set<string>();
   const primaryNormalized = new Set<string>();
+  const valid = models.filter(
+    (model) => typeof model?.id === "string" && model.id.trim().length > 0
+  );
 
-  for (const model of models) {
+  // Store frozen clones: later mutation of a caller's model objects (or of a
+  // resolved model handed to the host) cannot corrupt registry state.
+  const registered = valid.map((model) => freezeModelClone(model));
+
+  for (const model of registered) {
     MODELS_BY_ID.set(model.id, model);
     primaryIds.add(model.id);
 
@@ -45,7 +71,7 @@ export function registerCatalogModels(models: readonly CommandCodeGoModel[]): vo
     MODELS_BY_NORMALIZED.set(normId, model);
     primaryNormalized.add(normId);
 
-    if (model.wireId) {
+    if (typeof model.wireId === "string" && model.wireId.length > 0) {
       MODELS_BY_ID.set(model.wireId, model);
       primaryIds.add(model.wireId);
 
@@ -55,14 +81,17 @@ export function registerCatalogModels(models: readonly CommandCodeGoModel[]): vo
     }
   }
 
-  for (const model of models) {
+  for (const model of registered) {
     if (!model.aliases) continue;
     for (const alias of model.aliases) {
-      if (!primaryIds.has(alias)) {
+      if (typeof alias !== "string" || alias.length === 0) continue;
+      // First model wins an alias: never overwrite a primary id or an alias
+      // already claimed by an earlier model.
+      if (!primaryIds.has(alias) && !MODELS_BY_ID.has(alias)) {
         MODELS_BY_ID.set(alias, model);
       }
       const normAlias = normalizeModelId(alias);
-      if (!primaryNormalized.has(normAlias)) {
+      if (!primaryNormalized.has(normAlias) && !MODELS_BY_NORMALIZED.has(normAlias)) {
         MODELS_BY_NORMALIZED.set(normAlias, model);
       }
     }

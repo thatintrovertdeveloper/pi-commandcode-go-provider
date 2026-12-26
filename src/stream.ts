@@ -15,6 +15,7 @@ import {
   parseEventStream,
   parseMaxTokensCap,
   resolveDeclaredToolName,
+  sanitizeErrorText,
   sanitizeToolCallId,
 } from "./protocol.js";
 import {
@@ -39,6 +40,27 @@ import type {
 import { isRecord } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 300_000;
+const MAX_PENDING_TOOL_INPUT_CHARS = 4 * 1024 * 1024;
+
+/** Gateway URL override is only honored for the real gateway host (or localhost dev). */
+function resolveGatewayUrl(): string {
+  const raw = process.env.COMMANDCODE_GO_URL;
+  if (!raw) return DEFAULT_GATEWAY_URL;
+  try {
+    const url = new URL(raw);
+    const host = url.hostname;
+    if (url.protocol === "https:" && host === "api.commandcode.ai") return raw;
+    if (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      (host === "localhost" || host === "127.0.0.1" || host === "::1")
+    ) {
+      return raw;
+    }
+  } catch {
+    // unparseable override: fall through to default
+  }
+  return DEFAULT_GATEWAY_URL;
+}
 const COLD_VERSION_TIMEOUT_MS = 2_500;
 const UNKNOWN_MODEL_REFRESH_TIMEOUT_MS = 5_000;
 
@@ -47,9 +69,9 @@ export interface StreamRuntimeDeps {
   getCliVersion?: () => string;
   hasCliVersionCache?: () => boolean;
   hasFreshCliVersionCache?: () => boolean;
-  refreshCliVersion?: (force?: boolean) => Promise<string>;
+  refreshCliVersion?: (force?: boolean, opts?: { signal?: AbortSignal }) => Promise<string>;
   hasCatalogModel?: (id: string) => boolean;
-  refreshCatalog?: (force?: boolean) => Promise<unknown>;
+  refreshCatalog?: (force?: boolean, opts?: { signal?: AbortSignal }) => Promise<unknown>;
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -74,8 +96,11 @@ function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T
   });
 }
 
-function finiteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+/** Token counts are whole, non-negative, and bounded; anything else is unknown. */
+const MAX_TOKEN_COUNT = 100_000_000;
+function tokenCount(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.min(Math.max(Math.floor(value), 0), MAX_TOKEN_COUNT);
 }
 
 /**
@@ -94,12 +119,23 @@ function applyGatewayUsage(
   model: CommandCodeGoModel
 ): void {
   const details = isRecord(rawUsage.inputTokenDetails) ? rawUsage.inputTokenDetails : undefined;
-  const inputTokens = finiteNumber(rawUsage.inputTokens) ?? usage.input + usage.cacheRead + usage.cacheWrite;
-  const outputTokens = finiteNumber(rawUsage.outputTokens) ?? usage.output;
-  const cacheRead = finiteNumber(details?.cacheReadTokens) ?? usage.cacheRead;
-  const cacheWrite = finiteNumber(details?.cacheWriteTokens) ?? usage.cacheWrite;
+  const inputTokens = tokenCount(rawUsage.inputTokens) ?? usage.input + usage.cacheRead + usage.cacheWrite;
+  const outputTokens = tokenCount(rawUsage.outputTokens) ?? usage.output;
+  const cacheRead = tokenCount(details?.cacheReadTokens) ?? usage.cacheRead;
+  const cacheWrite = tokenCount(details?.cacheWriteTokens) ?? usage.cacheWrite;
   const uncachedInput = details ? Math.max(0, inputTokens - cacheRead - cacheWrite) : inputTokens;
-  const costRate = model.cost;
+  // Tiered pricing: the applicable tier is the one with the largest
+  // `inputTokensAbove` threshold the prompt size reaches.
+  let costRate: CommandCodeGoModel["cost"] = model.cost;
+  if (model.cost.tiers) {
+    let bestThreshold = -1;
+    for (const tier of model.cost.tiers) {
+      if (tier.inputTokensAbove <= inputTokens && tier.inputTokensAbove > bestThreshold) {
+        bestThreshold = tier.inputTokensAbove;
+        costRate = tier;
+      }
+    }
+  }
 
   usage.input = uncachedInput;
   usage.output = outputTokens;
@@ -122,20 +158,26 @@ function applyGatewayUsage(
 }
 
 function mapFinishReason(rawReason: unknown, hasToolCalls: boolean): StopReason {
+  if (typeof rawReason !== "string") return hasToolCalls ? "toolUse" : "stop";
+  const rawKey = rawReason.toLowerCase();
+  // Truncation wins over toolUse: a length-capped finish may hold partial
+  // tool-call arguments that must not be executed as if complete.
+  if (
+    rawKey === "length" ||
+    rawKey === "max_tokens" ||
+    rawKey === "max-tokens" ||
+    rawKey === "max_output_tokens" ||
+    rawKey === "model_context_window_exceeded"
+  ) {
+    return "length";
+  }
   if (hasToolCalls) return "toolUse";
-  if (typeof rawReason !== "string") return "stop";
-  switch (rawReason.toLowerCase()) {
+  switch (rawKey) {
     case "tool_calls":
     case "tool-calls":
     case "tool_use":
     case "tool-use":
       return "toolUse";
-    case "length":
-    case "max_tokens":
-    case "max-tokens":
-    case "max_output_tokens":
-    case "model_context_window_exceeded":
-      return "length";
     case "stop":
     case "end_turn":
     case "end-turn":
@@ -160,12 +202,13 @@ export function streamCommandCodeGo(
   const doHasFreshCliVersionCache = deps?.hasFreshCliVersionCache ?? (() => hasFreshCliVersionCache());
   const doRefreshCliVersion =
     deps?.refreshCliVersion ??
-    ((force?: boolean) =>
-      refreshCliVersion(force, { timeoutMs: force ? undefined : COLD_VERSION_TIMEOUT_MS }));
+    ((force?: boolean, opts?: { signal?: AbortSignal }) =>
+      refreshCliVersion(force, { timeoutMs: force ? undefined : COLD_VERSION_TIMEOUT_MS, signal: opts?.signal }));
   const doHasCatalogModel = deps?.hasCatalogModel ?? ((id: string) => hasCatalogModel(id));
   const doRefreshCatalog =
     deps?.refreshCatalog ??
-    ((force?: boolean) => refreshCatalog(force, { timeoutMs: UNKNOWN_MODEL_REFRESH_TIMEOUT_MS }));
+    ((force?: boolean, opts?: { signal?: AbortSignal }) =>
+      refreshCatalog(force, { timeoutMs: UNKNOWN_MODEL_REFRESH_TIMEOUT_MS, signal: opts?.signal }));
   // Pi 1.9.x delivers the prompt and the tool declarations inside the transcript;
   // OMP and older Pi builds still pass them as context fields.
   const effectiveContext = normalizeTranscriptContext(context);
@@ -191,7 +234,7 @@ export function streamCommandCodeGo(
   if (!apiKey) {
     message.stopReason = "error";
     message.errorMessage =
-      "No Command Code Go API key found. Place key in `command-code-go-api-keys`, set `COMMANDCODE_API_KEY` or `COMMAND_CODE_API_KEY`, or pass via auth config.";
+      "No Command Code Go API key found. Place key in the plugin directory file `command-code-go-api-keys`, set `COMMANDCODE_API_KEY` or `COMMAND_CODE_API_KEY`, or pass via auth config.";
     queueMicrotask(() => {
       stream.push({ type: "start", partial: message });
       stream.push({ type: "error", reason: "error", error: message });
@@ -203,7 +246,11 @@ export function streamCommandCodeGo(
   (async () => {
     stream.push({ type: "start", partial: message });
 
-    const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const rawTimeoutMs = options?.timeoutMs;
+    const timeoutMs =
+      typeof rawTimeoutMs === "number" && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+        ? Math.min(rawTimeoutMs, 3_600_000)
+        : DEFAULT_TIMEOUT_MS;
     const controller = new AbortController();
     // timeoutMs is the host's httpIdleTimeoutMs (Pi default 300s): it bounds the
     // gap between chunks, not total generation time. Re-arm on every raw chunk
@@ -215,6 +262,8 @@ export function streamCommandCodeGo(
       timeoutTimer = setTimeout(() => {
         controller.abort(new Error(`Command Code Go request timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      // Never keep the host process alive just for this idle timer.
+      timeoutTimer.unref?.();
     };
     armTimeout();
 
@@ -223,7 +272,7 @@ export function streamCommandCodeGo(
       : controller.signal;
 
     try {
-      const gatewayUrl = process.env.COMMANDCODE_GO_URL || DEFAULT_GATEWAY_URL;
+      const gatewayUrl = resolveGatewayUrl();
       const fetchImpl = options?.fetch ?? fetch;
 
       let retriedModel = false;
@@ -234,14 +283,14 @@ export function streamCommandCodeGo(
       if (autoRefresh) {
         const preflight: Promise<unknown>[] = [];
         if (!doHasCliVersionCache()) {
-          preflight.push(doRefreshCliVersion(false).catch(() => {}));
+          preflight.push(doRefreshCliVersion(false, { signal }).catch(() => {}));
         } else if (!doHasFreshCliVersionCache()) {
-          void doRefreshCliVersion(false).catch(() => {});
+          void doRefreshCliVersion(false, { signal }).catch(() => {});
         }
         if (!doHasCatalogModel(modelLike.id)) {
           retriedModel = true;
           preflight.push(
-            doRefreshCatalog(true)
+            doRefreshCatalog(true, { signal })
               .then(() => {
                 model = resolveModel(modelLike.id);
                 message.model = model.id;
@@ -308,7 +357,7 @@ export function streamCommandCodeGo(
         if (autoRefresh && !retriedCliVersion && isOutdatedCliVersionError(response.status, failureDetail)) {
           retriedCliVersion = true;
           const nextVersion = await awaitWithSignal(
-            doRefreshCliVersion(true).catch(() => cliVersion),
+            doRefreshCliVersion(true, { signal }).catch(() => cliVersion),
             signal
           );
           if (nextVersion && nextVersion !== cliVersion) {
@@ -319,7 +368,7 @@ export function streamCommandCodeGo(
         if (autoRefresh && !retriedModel && isUnknownModelError(response.status, failureDetail)) {
           retriedModel = true;
           const prevWireId = toWireModelId(model.id);
-          await awaitWithSignal(doRefreshCatalog(true).catch(() => {}), signal);
+          await awaitWithSignal(doRefreshCatalog(true, { signal }).catch(() => {}), signal);
           model = resolveModel(modelLike.id);
           message.model = model.id;
           if (toWireModelId(model.id) !== prevWireId) {
@@ -375,6 +424,8 @@ export function streamCommandCodeGo(
       // `tool-call` with the parsed input. Keep the deltas so a final event that
       // omits (or empties) `input` still yields the model's arguments.
       const pendingToolInputs = new Map<string, string>();
+      const seenToolCallIds = new Set<string>();
+      let synthesizedToolCallCounter = 0;
       const pendingToolNames = new Map<string, string>();
 
       // Tools schema lookup for argument filtering and name resolution
@@ -403,7 +454,7 @@ export function streamCommandCodeGo(
             (typeof errPayload.detail === "string" ? errPayload.detail : undefined) ??
             "Gateway mid-stream error";
           message.stopReason = "error";
-          message.errorMessage = msg;
+          message.errorMessage = sanitizeErrorText(msg);
           stream.push({ type: "error", reason: "error", error: message });
           return;
         }
@@ -515,7 +566,14 @@ export function streamCommandCodeGo(
             const id = String(event.id ?? event.toolCallId ?? "");
             const delta = typeof event.delta === "string" ? event.delta : "";
             if (id && delta.length > 0) {
-              pendingToolInputs.set(id, (pendingToolInputs.get(id) ?? "") + delta);
+              const nextInput = (pendingToolInputs.get(id) ?? "") + delta;
+              if (nextInput.length > MAX_PENDING_TOOL_INPUT_CHARS) {
+                message.stopReason = "error";
+                message.errorMessage = "Command Code gateway tool input exceeded maximum size";
+                stream.push({ type: "error", reason: "error", error: message });
+                return;
+              }
+              pendingToolInputs.set(id, nextInput);
             }
             break;
           }
@@ -525,8 +583,16 @@ export function streamCommandCodeGo(
 
           case "tool-call": {
             hasToolCalls = true;
-            const rawCallId = String(event.toolCallId ?? event.id ?? `call_${Date.now()}`);
+            const rawCallId = String(
+              event.toolCallId ?? event.id ?? `call_${Date.now()}_${++synthesizedToolCallCounter}`
+            );
             const callId = sanitizeToolCallId(rawCallId);
+            if (seenToolCallIds.has(callId)) {
+              pendingToolInputs.delete(rawCallId);
+              pendingToolNames.delete(rawCallId);
+              break;
+            }
+            seenToolCallIds.add(callId);
             const rawToolName = String(
               event.toolName ?? event.name ?? pendingToolNames.get(rawCallId) ?? "unknown"
             );
@@ -589,17 +655,27 @@ export function streamCommandCodeGo(
             const finishKey = typeof rawFinish === "string" ? rawFinish.trim().toLowerCase() : "";
             const providerFailure =
               finishKey === "error" || /^(?:network|connection|upstream)[-_\s]?error$/.test(finishKey);
+            const truncatedToolCall =
+              hasToolCalls &&
+              (finishKey === "length" ||
+                finishKey === "max_tokens" ||
+                finishKey === "max-tokens" ||
+                finishKey === "max_output_tokens");
+            if (providerFailure || truncatedToolCall) {
             // Provider-side failure finishes are not business stop reasons: keep
             // partial content but report an error so the host can retry instead
             // of presenting a truncated answer as complete.
-            if (providerFailure) {
               closeOpenBlocks();
               const errPayload = isRecord(event.error) ? event.error : undefined;
               message.stopReason = "error";
-              message.errorMessage =
+              message.errorMessage = sanitizeErrorText(
+                (truncatedToolCall
+                  ? "Command Code gateway truncated the response with pending tool calls; incomplete tool calls were discarded"
+                  : undefined) ??
                 (typeof errPayload?.message === "string" ? errPayload.message : undefined) ??
                 (typeof event.message === "string" ? event.message : undefined) ??
-                `Provider reported ${String(rawFinish)}`;
+                `Provider reported ${String(rawFinish)}`
+              );
               stream.push({ type: "error", reason: "error", error: message });
               return;
             }
@@ -631,9 +707,10 @@ export function streamCommandCodeGo(
       message.stopReason = finalReason;
       stream.push({ type: "done", reason: finalReason, message });
     } catch (err) {
-      message.stopReason = "error";
-      message.errorMessage = err instanceof Error ? err.message : String(err);
-      stream.push({ type: "error", reason: "error", error: message });
+      const userAborted = options?.signal?.aborted === true;
+      message.stopReason = userAborted ? "aborted" : "error";
+      message.errorMessage = sanitizeErrorText(err instanceof Error ? err.message : String(err));
+      stream.push({ type: "error", reason: userAborted ? "aborted" : "error", error: message });
     } finally {
       clearTimeout(timeoutTimer);
     }

@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "omp-command-code-go-provider",
+      "name": "pi-commandcode-go-provider",
       "devDependencies": {
         "@types/bun": "^1.4.4",
         "@types/node": "^26.6.6",

@@ -17,7 +17,8 @@ export function resolveAgentCacheDir(): string {
   if (existsSync(piDir)) return piDir;
 
   try {
-    mkdirSync(ompDir, { recursive: true });
+    // 0700: this directory sits next to host auth files; never world-readable.
+    mkdirSync(ompDir, { recursive: true, mode: 0o700 });
   } catch {
     // Ignore directory creation errors (e.g. read-only home)
   }

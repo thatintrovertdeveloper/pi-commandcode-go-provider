@@ -10,14 +10,14 @@ const modelId = process.argv[2] ?? defaultFree ?? "deepseek-v4.1-flash";
 const prompt = process.argv[3] ?? "Say 1";
 
 console.log(`[test-model] Testing model: ${modelId}`);
-console.log(`[test-model] Prompt: "${prompt}"`);
+console.log(`[test-model] Prompt: (${prompt.length} chars)`);
 
 const key = resolveApiKey();
 if (!key) {
   console.error("[test-model] Error: No API key found!");
   process.exit(1);
 }
-console.log(`[test-model] API Key found (starts with: ${key.slice(0, 6)}...)`);
+console.log(`[test-model] API Key found`);
 
 const model = resolveModel(modelId);
 console.log(`[test-model] Resolved model: ${model.id} (${model.name}), cost: ${JSON.stringify(model.cost)}`);

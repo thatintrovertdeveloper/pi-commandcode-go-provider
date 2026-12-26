@@ -415,8 +415,28 @@ describe("protocol", () => {
     test("parseEventLine ignores SSE prefixes, empty lines, and comments", () => {
       expect(parseEventLine("")).toBeUndefined();
       expect(parseEventLine(": keep-alive")).toBeUndefined();
-      expect(parseEventLine("data: [DONE]")).toBeUndefined();
       expect(parseEventLine('data: {"type":"finish"}')).toEqual({ type: "finish" });
+    });
+
+    test("parseEventLine treats [DONE] as a clean stop finish", () => {
+      expect(parseEventLine("data: [DONE]")).toEqual({ type: "finish", finishReason: "stop" });
+      expect(parseEventLine("[DONE]")).toEqual({ type: "finish", finishReason: "stop" });
+    });
+
+    test("gatewayErrorDetail bounds and sanitizes every JSON error path", () => {
+      const longMsg = "x".repeat(5000);
+      const detail = gatewayErrorDetail(JSON.stringify({ error: { message: longMsg, code: "E1" } }));
+      expect(detail.length).toBeLessThanOrEqual(1000);
+      const ansi = gatewayErrorDetail(JSON.stringify({ error: "\u001b[31mboom\u001b[0m" }));
+      expect(ansi).not.toContain("\u001b");
+      expect(ansi).toContain("boom");
+    });
+
+    test("dropNullArguments drops dangerous keys instead of assigning them", () => {
+      const input = JSON.parse('{"__proto__":{"polluted":true},"constructor":1,"keep":2}') as unknown;
+      const out = dropNullArguments(input, undefined) as Record<string, unknown>;
+      expect(out).toEqual({ keep: 2 });
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     });
 
     test("parseEventStream parses chunked stream correctly", async () => {

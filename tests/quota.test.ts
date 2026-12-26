@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { fetchQuota, fetchUsageOverview, fetchUsageSummary } from "../src/quota.js";
+import { addOneMonthClamped, fetchQuota, fetchUsageOverview, fetchUsageSummary } from "../src/quota.js";
 
 const UPSTREAM_PAYLOAD = {
   credits: {
@@ -162,5 +162,47 @@ describe("fetchUsageOverview", () => {
     }, 500);
     const overview = await fetchUsageOverview("user_test_key");
     expect(overview).toBeUndefined();
+  });
+
+  test("leaves monthlyGrant unset when monthly spend is unknown (no totalCost fallback)", async () => {
+    const summaryNoMonthly = { ...USAGE_SUMMARY_PAYLOAD } as Record<string, unknown>;
+    delete summaryNoMonthly.totalMonthlyCredits;
+    stubFetchRoutes({
+      "/billing/credits": UPSTREAM_PAYLOAD,
+      "/usage/summary": summaryNoMonthly,
+    });
+    const overview = await fetchUsageOverview("user_test_key");
+    expect(overview).toBeDefined();
+    expect(overview!.summary.totalMonthlyCredits).toBeUndefined();
+    expect(overview!.monthlyGrant).toBeUndefined();
+  });
+});
+
+describe("amount validation and month math", () => {
+  test("addOneMonthClamped clamps the day to the target month", () => {
+    expect(addOneMonthClamped(new Date("2026-01-31T10:00:00Z")).toISOString()).toBe("2026-02-28T10:00:00.000Z");
+    expect(addOneMonthClamped(new Date("2024-01-31T10:00:00Z")).toISOString()).toBe("2024-02-29T10:00:00.000Z");
+    expect(addOneMonthClamped(new Date("2026-12-15T10:00:00Z")).toISOString()).toBe("2027-01-15T10:00:00.000Z");
+  });
+
+  test("fetchQuota rejects negative credit balances", async () => {
+    stubFetch({
+      credits: { monthlyCredits: -5, purchasedCredits: 1 },
+      windowLimits: {},
+    });
+    const quota = await fetchQuota("user_test_key");
+    expect(quota).toBeDefined();
+    expect(quota!.creditsRemaining).toBeUndefined();
+    expect(quota!.purchasedCredits).toBe(1);
+  });
+
+  test("fetchQuota drops unparseable resetAt strings", async () => {
+    stubFetch({
+      credits: { monthlyCredits: 1 },
+      windowLimits: { fiveHour: { used: 0.1, cap: 3, resetAt: "[31mnot-a-date" } },
+    });
+    const quota = await fetchQuota("user_test_key");
+    expect(quota).toBeDefined();
+    expect(quota!.fiveHourWindow!.resetAt).toBeUndefined();
   });
 });

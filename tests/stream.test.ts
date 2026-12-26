@@ -779,7 +779,7 @@ describe("streamCommandCodeGo", () => {
   });
 
   test("honors AbortSignal during pre-flight refresh and does not double-refresh on 404 after pre-flight", async () => {
-    // 1) Abort during stalled pre-flight refresh resolves immediately with error
+    // 1) Abort during stalled pre-flight refresh resolves immediately as aborted
     const ac = new AbortController();
     let fetchCalled = false;
     const abortStream = streamCommandCodeGo(
@@ -802,7 +802,7 @@ describe("streamCommandCodeGo", () => {
     );
     queueMicrotask(() => ac.abort(new Error("caller cancelled")));
     const aborted = await abortStream.result();
-    expect(aborted.stopReason).toBe("error");
+    expect(aborted.stopReason).toBe("aborted");
     expect(aborted.errorMessage).toContain("caller cancelled");
     expect(fetchCalled).toBe(false);
 
@@ -830,5 +830,79 @@ describe("streamCommandCodeGo", () => {
     const failed = await notFoundStream.result();
     expect(failed.stopReason).toBe("error");
     expect(catalogRefreshes).toBe(1);
+  });
+
+  test("length-truncated tool calls are reported as error, not done/toolUse", async () => {
+    const mockBody = createMockStream([
+      JSON.stringify({
+        type: "tool-call",
+        toolCallId: "call_truncated_1",
+        toolName: "bash",
+        input: { command: "ls" },
+      }) + "\n",
+      '{"type":"finish","finishReason":"length"}\n',
+    ]);
+    const mockFetch = async () =>
+      new Response(mockBody, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+    const stream = streamCommandCodeGo(
+      resolveModel("deepseek-v4-pro"),
+      {
+        messages: [{ role: "user", content: "List files" }],
+        tools: [
+          {
+            name: "bash",
+            description: "Run shell command",
+            parameters: {
+              type: "object",
+              properties: { command: { type: "string" } },
+              required: ["command"],
+            },
+          },
+        ],
+      },
+      { apiKey: "mock_key", fetch: mockFetch }
+    );
+    const events: AssistantMessageEvent[] = [];
+    for await (const event of stream) events.push(event);
+    expect(events.find((e) => e.type === "done")).toBeUndefined();
+    const errorEvent = events.find((e) => e.type === "error");
+    expect(errorEvent).toBeDefined();
+    if (errorEvent && errorEvent.type === "error") {
+      expect(errorEvent.error.stopReason).toBe("error");
+      expect(errorEvent.error.errorMessage).toContain("truncated");
+    }
+  });
+
+  test("duplicate tool-call events with the same id are emitted once", async () => {
+    const call = JSON.stringify({
+      type: "tool-call",
+      toolCallId: "call_dup_1",
+      toolName: "bash",
+      input: { command: "ls" },
+    }) + "\n";
+    const mockBody = createMockStream([call, call, '{"type":"finish","finishReason":"tool_calls"}\n']);
+    const mockFetch = async () =>
+      new Response(mockBody, { status: 200, headers: { "content-type": "application/x-ndjson" } });
+    const stream = streamCommandCodeGo(
+      resolveModel("deepseek-v4-pro"),
+      {
+        messages: [{ role: "user", content: "List files" }],
+        tools: [
+          {
+            name: "bash",
+            description: "Run shell command",
+            parameters: {
+              type: "object",
+              properties: { command: { type: "string" } },
+              required: ["command"],
+            },
+          },
+        ],
+      },
+      { apiKey: "mock_key", fetch: mockFetch }
+    );
+    const events: AssistantMessageEvent[] = [];
+    for await (const event of stream) events.push(event);
+    expect(events.filter((e) => e.type === "toolcall_end")).toHaveLength(1);
   });
 });

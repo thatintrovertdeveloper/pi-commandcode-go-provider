@@ -96,9 +96,15 @@ describe("cli version tracking", () => {
     expect(await refreshCliVersion(true, { cachePath, fetchImpl: errFetch })).toBe(before);
   });
 
-  test("auto-update can be disabled via env", () => {
-    expect(autoUpdateEnabled()).toBe(true);
+  test("auto-update is opt-in only (default off, typos do not enable)", () => {
+    expect(autoUpdateEnabled()).toBe(false);
     process.env.COMMANDCODE_GO_AUTO_UPDATE = "0";
     expect(autoUpdateEnabled()).toBe(false);
+    process.env.COMMANDCODE_GO_AUTO_UPDATE = "yes";
+    expect(autoUpdateEnabled()).toBe(false);
+    process.env.COMMANDCODE_GO_AUTO_UPDATE = "1";
+    expect(autoUpdateEnabled()).toBe(true);
+    process.env.COMMANDCODE_GO_AUTO_UPDATE = "true";
+    expect(autoUpdateEnabled()).toBe(true);
   });
 });

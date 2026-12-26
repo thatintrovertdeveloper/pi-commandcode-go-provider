@@ -1,7 +1,8 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAgentCacheDir } from "./cache-dir.js";
+import { readTextCapped, writeFileAtomicNoFollow } from "./fs-safe.js";
+import { readJsonCapped } from "./http.js";
 
 /** Bundled offline fallback for `command-code` CLI version; live versions auto-refresh from npm at runtime. */
 export const FALLBACK_CLI_VERSION = "1.96.1";
@@ -10,6 +11,16 @@ export const NPM_LATEST_URL = "https://registry.npmjs.org/command-code/latest";
 const TTL_MS = 6 * 60 * 60 * 1000;
 const TIMEOUT_MS = 5_000;
 const SEMVER = /^\d+\.\d+\.\d+$/;
+const MAX_CACHE_BYTES = 64 * 1024;
+const MAX_NPM_BODY_BYTES = 1024 * 1024;
+/** Clock-skew allowance for a cached `fetchedAt` in the future. */
+const FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+/** Semver with plausible components (rejects cache-poisoning like 999.999.999). */
+function isPlausibleVersion(value: string): boolean {
+  if (!SEMVER.test(value)) return false;
+  return value.split(".").every((part) => Number(part) <= 10_000);
+}
 
 const LEGACY_CACHE_PATH = join(
   fileURLToPath(new URL("..", import.meta.url)),
@@ -20,6 +31,7 @@ export interface RefreshCliVersionOptions {
   cachePath?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 interface VersionCache {
@@ -40,9 +52,17 @@ function resolveCachePath(override?: string): string {
 
 function readCacheFile(filePath: string): VersionCache | undefined {
   try {
-    if (!existsSync(filePath)) return undefined;
-    const raw = JSON.parse(readFileSync(filePath, "utf-8")) as Partial<VersionCache>;
-    if (typeof raw.version === "string" && SEMVER.test(raw.version) && typeof raw.fetchedAt === "number") {
+    const text = readTextCapped(filePath, MAX_CACHE_BYTES);
+    if (text === undefined) return undefined;
+    const raw = JSON.parse(text) as Partial<VersionCache>;
+    if (
+      typeof raw.version === "string" &&
+      isPlausibleVersion(raw.version) &&
+      typeof raw.fetchedAt === "number" &&
+      Number.isFinite(raw.fetchedAt) &&
+      raw.fetchedAt > 0 &&
+      raw.fetchedAt <= Date.now() + FUTURE_SKEW_MS
+    ) {
       return { version: raw.version, fetchedAt: raw.fetchedAt };
     }
   } catch {
@@ -101,22 +121,23 @@ export function getCliVersion(cachePath?: string): string {
 async function fetchAndStoreCliVersion(
   target: string,
   fetchImpl: typeof fetch,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<string> {
   try {
     const res = await fetchImpl(NPM_LATEST_URL, {
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return getCliVersion(target);
-    const body = (await res.json()) as { version?: unknown };
-    if (typeof body.version === "string" && SEMVER.test(body.version)) {
+    const body = (await readJsonCapped(res, MAX_NPM_BODY_BYTES)) as { version?: unknown };
+    if (typeof body.version === "string" && isPlausibleVersion(body.version)) {
       const entry: VersionCache = { version: body.version, fetchedAt: Date.now() };
       memoByCachePath.set(target, entry);
       try {
-        writeFileSync(target, JSON.stringify(entry), "utf-8");
+        writeFileAtomicNoFollow(target, JSON.stringify(entry));
       } catch {
-        // read-only dir: memory cache only
+        // read-only dir or symlinked target: memory cache only
       }
     }
   } catch {
@@ -141,7 +162,7 @@ export async function refreshCliVersion(
 
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS;
-  const task = fetchAndStoreCliVersion(target, fetchImpl, timeoutMs).finally(() => {
+  const task = fetchAndStoreCliVersion(target, fetchImpl, timeoutMs, options.signal).finally(() => {
     if (inFlightByCachePath.get(target) === task) {
       inFlightByCachePath.delete(target);
     }

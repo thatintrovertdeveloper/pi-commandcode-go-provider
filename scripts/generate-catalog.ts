@@ -6,8 +6,10 @@
  * Usage: `bun run scripts/generate-catalog.ts` (add `--check` to diff against live).
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { writeFileAtomicNoFollow } from "../src/fs-safe.js";
+import { readJsonCapped } from "../src/http.js";
 import type { CommandCodeGoModel } from "../src/types.js";
 import {
   GO_PLAN,
@@ -41,7 +43,7 @@ async function main(): Promise<void> {
   });
   if (!res.ok) throw new Error(`catalog fetch failed: HTTP ${res.status}`);
 
-  const payload: unknown = await res.json();
+  const payload: unknown = await readJsonCapped(res, 8 * 1024 * 1024);
   const models = parseUpstreamGoCatalog(payload);
   if (!models) throw new Error("catalog payload has no data array");
   if (models.length === 0) throw new Error("catalog produced no Go-plan models");
@@ -57,7 +59,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  writeFileSync(OUTPUT_PATH, rendered, "utf-8");
+  writeFileAtomicNoFollow(OUTPUT_PATH, rendered, 0o644);
   console.log(`[generate-catalog] wrote ${models.length} Go models to ${OUTPUT_PATH}`);
 }
 

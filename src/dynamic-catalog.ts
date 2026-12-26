@@ -1,7 +1,9 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resolveApiKey } from "./auth.js";
 import { resolveAgentCacheDir } from "./cache-dir.js";
+import { writeFileAtomicNoFollow } from "./fs-safe.js";
+import { readJsonCapped } from "./http.js";
 import { COMMAND_CODE_GO_MODELS, registerCatalogModels } from "./catalog.js";
 import { getCliVersion } from "./protocol.js";
 import type { CommandCodeGoModel } from "./types.js";
@@ -19,12 +21,15 @@ const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 interface CachedCatalogFile {
   version: number;
   models: CommandCodeGoModel[];
+  /** Epoch ms when this payload was saved; freshness is judged on it, not mtime. */
+  savedAt?: number;
 }
 
 export interface RefreshCatalogOptions {
   cachePath?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface RefreshCatalogResult {
@@ -44,25 +49,70 @@ function getCachePath(override?: string): string {
   return join(resolveAgentCacheDir(), "commandcode-go-catalog.json");
 }
 
-function isModel(value: unknown): value is CommandCodeGoModel {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.name === "string" &&
-    typeof value.contextWindow === "number" &&
-    typeof value.maxTokens === "number" &&
-    typeof value.reasoning === "boolean" &&
-    isRecord(value.cost)
-  );
+const MAX_CATALOG_CACHE_BYTES = 8 * 1024 * 1024;
+const MAX_CACHED_MODELS = 1000;
+
+function isFiniteRate(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function readValidCache(cachePath: string): CommandCodeGoModel[] | undefined {
+function isValidCost(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (!isFiniteRate(value.input) || !isFiniteRate(value.output)) return false;
+  if (value.cacheRead !== undefined && !isFiniteRate(value.cacheRead)) return false;
+  if (value.cacheWrite !== undefined && !isFiniteRate(value.cacheWrite)) return false;
+  if (value.tiers !== undefined) {
+    if (!Array.isArray(value.tiers)) return false;
+    for (const tier of value.tiers) {
+      if (!isRecord(tier)) return false;
+      if (!isFiniteRate(tier.input) || !isFiniteRate(tier.output)) return false;
+      if (tier.cacheRead !== undefined && !isFiniteRate(tier.cacheRead)) return false;
+      if (tier.cacheWrite !== undefined && !isFiniteRate(tier.cacheWrite)) return false;
+      if (typeof tier.inputTokensAbove !== "number" || !Number.isFinite(tier.inputTokensAbove) || tier.inputTokensAbove <= 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isModel(value: unknown): value is CommandCodeGoModel {
+  if (!isRecord(value)) return false;
+  if (typeof value.id !== "string" || value.id.trim().length === 0 || value.id.length > 300) return false;
+  if (typeof value.name !== "string" || value.name.trim().length === 0 || value.name.length > 300) return false;
+  if (typeof value.contextWindow !== "number" || !Number.isFinite(value.contextWindow) || value.contextWindow <= 0 || value.contextWindow > 100_000_000) return false;
+  if (typeof value.maxTokens !== "number" || !Number.isFinite(value.maxTokens) || value.maxTokens <= 0 || value.maxTokens > 2_000_000) return false;
+  if (typeof value.reasoning !== "boolean") return false;
+  if (!isValidCost(value.cost)) return false;
+  if (value.wireId !== undefined && (typeof value.wireId !== "string" || value.wireId.length === 0 || value.wireId.length > 300)) return false;
+  if (value.aliases !== undefined && (!Array.isArray(value.aliases) || !value.aliases.every((a) => typeof a === "string" && a.length > 0 && a.length <= 300))) return false;
+  if (value.input !== undefined && (!Array.isArray(value.input) || !value.input.every((m) => m === "text" || m === "image" || m === "audio"))) return false;
+  return true;
+}
+
+/** Clock-skew allowance when judging a stored `savedAt` timestamp. */
+const FUTURE_SKEW_MS = 60_000;
+
+function readCacheEntry(cachePath: string): { models: CommandCodeGoModel[]; savedAt: number } | undefined {
   try {
     if (!existsSync(cachePath)) return undefined;
+    const stats = statSync(cachePath);
+    if (stats.size > MAX_CATALOG_CACHE_BYTES) return undefined;
     const parsed: unknown = JSON.parse(readFileSync(cachePath, "utf-8"));
     if (isRecord(parsed) && parsed.version === CATALOG_CACHE_VERSION && Array.isArray(parsed.models)) {
-      const models = parsed.models.filter(isModel);
-      if (models.length > 0) return models;
+      const seen = new Set<string>();
+      const models = parsed.models.filter(isModel).filter((model) => {
+        if (seen.has(model.id)) return false;
+        seen.add(model.id);
+        return true;
+      });
+      if (models.length > 0) {
+        const envelopeSavedAt =
+          typeof parsed.savedAt === "number" && Number.isFinite(parsed.savedAt) && parsed.savedAt > 0
+            ? parsed.savedAt
+            : undefined;
+        return { models: models.slice(0, MAX_CACHED_MODELS), savedAt: envelopeSavedAt ?? stats.mtimeMs };
+      }
     }
   } catch {
     // Corrupt or unreadable cache: fall back to bundled catalog / refetch
@@ -70,19 +120,28 @@ function readValidCache(cachePath: string): CommandCodeGoModel[] | undefined {
   return undefined;
 }
 
+function readValidCache(cachePath: string): CommandCodeGoModel[] | undefined {
+  return readCacheEntry(cachePath)?.models;
+}
+
 export function loadCachedCatalog(cachePath?: string): CommandCodeGoModel[] {
   const target = getCachePath(cachePath);
-  return memoryFallbackByCachePath.get(target)?.models ?? readValidCache(target) ?? COMMAND_CODE_GO_MODELS;
+  const disk = readCacheEntry(target);
+  const memory = memoryFallbackByCachePath.get(target);
+  // Prefer whichever representation is newer: a read-only-dir memory fallback
+  // must not shadow a newer cache written by another host process (and vice versa).
+  if (memory && (!disk || memory.savedAt >= disk.savedAt)) return memory.models;
+  return disk?.models ?? COMMAND_CODE_GO_MODELS;
 }
 
 export function saveCachedCatalog(models: CommandCodeGoModel[], cachePath?: string): void {
   const target = getCachePath(cachePath);
   try {
-    const payload: CachedCatalogFile = { version: CATALOG_CACHE_VERSION, models };
-    writeFileSync(target, JSON.stringify(payload, null, 2), "utf-8");
+    const payload: CachedCatalogFile = { version: CATALOG_CACHE_VERSION, models, savedAt: Date.now() };
+    writeFileAtomicNoFollow(target, JSON.stringify(payload, null, 2));
     memoryFallbackByCachePath.delete(target);
   } catch {
-    // Read-only install/home dir: retain in-memory catalog for this process
+    // Read-only dir or symlinked target: retain in-memory catalog for this process
     memoryFallbackByCachePath.set(target, { models: [...models], savedAt: Date.now() });
   }
 }
@@ -96,15 +155,18 @@ export function hasCachedCatalog(cachePath?: string): boolean {
 /** True when a current-version cache exists and is within the TTL window. */
 export function isCatalogCacheFresh(cachePath?: string): boolean {
   const target = getCachePath(cachePath);
+  const now = Date.now();
   const mem = memoryFallbackByCachePath.get(target);
-  if (mem !== undefined) return Date.now() - mem.savedAt < CACHE_TTL_MS;
-  try {
-    const stats = statSync(target);
-    if (Date.now() - stats.mtimeMs >= CACHE_TTL_MS) return false;
-    return readValidCache(target) !== undefined;
-  } catch {
-    return false;
+  if (mem !== undefined) {
+    const age = now - mem.savedAt;
+    return age >= -FUTURE_SKEW_MS && age < CACHE_TTL_MS;
   }
+  const entry = readCacheEntry(target);
+  if (!entry) return false;
+  // Age from the envelope `savedAt` (mtime fallback for legacy files): a future
+  // timestamp beyond clock skew is never "fresh forever".
+  const age = now - entry.savedAt;
+  return age >= -FUTURE_SKEW_MS && age < CACHE_TTL_MS;
 }
 
 function diffCatalogs(
@@ -142,7 +204,8 @@ function diffCatalogs(
 async function fetchAndStoreCatalog(
   cachePath: string,
   fetchImpl: typeof fetch,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<RefreshCatalogResult> {
   const previous = loadCachedCatalog(cachePath);
   const apiKey = resolveApiKey();
@@ -155,7 +218,7 @@ async function fetchAndStoreCatalog(
         "user-agent": "cli",
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
     });
 
     if (!res.ok) {
@@ -169,7 +232,7 @@ async function fetchAndStoreCatalog(
       };
     }
 
-    const payload: unknown = await res.json();
+    const payload: unknown = await readJsonCapped(res, MAX_CATALOG_CACHE_BYTES);
     const liveModels = parseUpstreamGoCatalog(payload);
     if (!liveModels) {
       return {
@@ -247,7 +310,7 @@ export async function refreshCatalog(
   const existing = inFlightByCachePath.get(cachePath);
   if (existing) return existing;
 
-  const task = fetchAndStoreCatalog(cachePath, fetchImpl, timeoutMs).finally(() => {
+  const task = fetchAndStoreCatalog(cachePath, fetchImpl, timeoutMs, options.signal).finally(() => {
     if (inFlightByCachePath.get(cachePath) === task) {
       inFlightByCachePath.delete(cachePath);
     }

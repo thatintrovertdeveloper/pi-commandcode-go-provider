@@ -38,14 +38,29 @@ interface RawCatalogModel {
 }
 
 /** Bare, CLI-friendly alias for an exact upstream id (`vendor/model:free` -> `model-free`). */
-export function cleanModelId(rawId: string): string {
+export function cleanModelId(rawId: unknown): string {
+  if (typeof rawId !== "string") return "";
   const id = rawId.trim();
   const bare = id.includes("/") ? id.split("/").slice(1).join("/") : id;
   return bare.toLowerCase().replace(/:/g, "-");
 }
 
 function positiveNumberOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(value, 100_000_000);
+}
+
+/** C0/C1 control characters (incl. ESC/ANSI sequences) must never reach ids, labels, or UI text. */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** Strips control characters, collapses whitespace runs, trims, and caps length. */
+function cleanDisplayText(value: string, maxLength: number): string {
+  return value.replace(CONTROL_CHARS, " ").replace(/\s+/g, " ").trim().slice(0, maxLength);
+}
+
+/** Ids and aliases are single tokens: no whitespace, bounded length. */
+function isSafeIdToken(value: string): boolean {
+  return value.length > 0 && value.length <= 200 && !/\s/.test(value);
 }
 
 function clampToGatewayCeiling(tokens: number): number {
@@ -112,8 +127,8 @@ function toAliases(raw: RawCatalogModel, id: string, wireId: string): string[] {
   const seen = new Set<string>();
   for (const entry of raw.aliases) {
     if (typeof entry !== "string") continue;
-    const trimmed = entry.trim();
-    if (!trimmed || trimmed === id || trimmed === wireId) continue;
+    const trimmed = cleanDisplayText(entry, 128);
+    if (!trimmed || !isSafeIdToken(trimmed) || trimmed === id || trimmed === wireId) continue;
     seen.add(trimmed);
   }
   return [...seen];
@@ -126,9 +141,10 @@ export function parseUpstreamGoModel(entry: unknown): CommandCodeGoModel | undef
   if (typeof raw.id !== "string" || raw.id.trim().length === 0) return undefined;
   if (raw.hidden === true || raw.minimumPlan !== GO_PLAN) return undefined;
 
-  const wireId = raw.id.trim();
+  const wireId = cleanDisplayText(raw.id, 300);
+  if (!isSafeIdToken(wireId)) return undefined;
   const id = cleanModelId(wireId);
-  if (!id) return undefined;
+  if (!id || !isSafeIdToken(id)) return undefined;
 
   const efforts = toEfforts(raw);
   const aliases = toAliases(raw, id, wireId);
@@ -136,12 +152,13 @@ export function parseUpstreamGoModel(entry: unknown): CommandCodeGoModel | undef
     ? raw.inputModalities.filter((m): m is string => m === "text" || m === "image")
     : [];
   const declaredMax = positiveNumberOr(raw.maxOutputTokens, MAX_OUTPUT_TOKENS);
-  const label =
+  const rawLabel =
     isRecord(raw.display) && typeof raw.display.label === "string" && raw.display.label.trim().length > 0
-      ? raw.display.label.trim()
+      ? raw.display.label
       : typeof raw.name === "string" && raw.name.trim().length > 0
-        ? raw.name.trim()
+        ? raw.name
         : id;
+  const label = cleanDisplayText(rawLabel, 200) || id;
 
   return {
     id,
@@ -166,12 +183,29 @@ export function parseUpstreamGoCatalog(payload: unknown): CommandCodeGoModel[] |
   if (!isRecord(payload) || !Array.isArray(payload.data)) return undefined;
   const models: CommandCodeGoModel[] = [];
   const seen = new Set<string>();
-  for (const entry of payload.data) {
+  const claimedAliases = new Set<string>();
+  // Bound work on a hostile payload: at most 1000 rows are ever considered.
+  for (const entry of payload.data.slice(0, 1000)) {
     const model = parseUpstreamGoModel(entry);
     if (!model) continue;
     const key = model.id.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
+    claimedAliases.add(key);
+    claimedAliases.add(cleanModelId(model.wireId).toLowerCase());
+    if (model.aliases) {
+      // First model wins an alias: later rows cannot steal an earlier alias
+      // (or an earlier model's id) by repeating it.
+      model.aliases = model.aliases.filter((alias) => {
+        const aliasKey = alias.toLowerCase();
+        const aliasNorm = cleanModelId(alias).toLowerCase();
+        if (claimedAliases.has(aliasKey) || claimedAliases.has(aliasNorm)) return false;
+        claimedAliases.add(aliasKey);
+        claimedAliases.add(aliasNorm);
+        return true;
+      });
+      if (model.aliases.length === 0) delete model.aliases;
+    }
     models.push(model);
   }
   return models;

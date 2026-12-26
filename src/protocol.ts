@@ -72,13 +72,19 @@ function allowsNull(schema: unknown): boolean {
   return Array.isArray(schema.anyOf) && schema.anyOf.some(allowsNull);
 }
 
+/** Keys that must never be assigned onto a fresh object literal. */
+const DANGEROUS_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+/** Recursion bound for dropNullArguments (JSON.parse input is parser-bounded, but be safe). */
+const MAX_ARGUMENT_DEPTH = 100;
+
 /**
  * Drops null arguments that the model passed for optional fields.
  */
-export function dropNullArguments(value: unknown, schema: unknown): unknown {
+export function dropNullArguments(value: unknown, schema: unknown, depth = 0): unknown {
+  if (depth > MAX_ARGUMENT_DEPTH) return value;
   if (Array.isArray(value)) {
     const items = isRecord(schema) ? schema.items : undefined;
-    return value.map((entry) => dropNullArguments(entry, items));
+    return value.map((entry) => dropNullArguments(entry, items, depth + 1));
   }
   if (!isRecord(value)) return value;
   const properties =
@@ -90,11 +96,12 @@ export function dropNullArguments(value: unknown, schema: unknown): unknown {
   );
   const dropped: Record<string, unknown> = {};
   for (const [name, entry] of Object.entries(value)) {
+    if (DANGEROUS_OBJECT_KEYS.has(name)) continue;
     if (entry === null) {
       const declared = properties?.[name];
       if (declared !== undefined && !required.has(name) && !allowsNull(declared)) continue;
     }
-    dropped[name] = dropNullArguments(entry, properties?.[name]);
+    dropped[name] = dropNullArguments(entry, properties?.[name], depth + 1);
   }
   return dropped;
 }
@@ -144,8 +151,6 @@ const PROPERTY_SYNONYMS: Record<string, readonly string[]> = {
   code: ["source", "source_code"],
 };
 
-/** Keys that only describe intent and must never satisfy a required argument. */
-const INTENT_KEYS = new Set(["i", "intent", "description", "reason", "thought", "explanation", "summary", "note", "label"]);
 
 /** Tool names models emit for the primitive operations hosts declare. */
 const TOOL_NAME_ALIASES: Record<string, string> = {
@@ -304,20 +309,15 @@ export function repairToolArguments(args: unknown, toolName?: string, schema?: u
     }
   }
 
-  // One stray string value for a tool that requires exactly one string argument.
-  if (requiredProps.length === 1 && repaired[requiredProps[0]] === undefined) {
-    const entries = Object.entries(repaired);
-    const only = entries[0];
-    if (
-      entries.length === 1 &&
-      only &&
-      !declaredSet.has(only[0]) &&
-      !INTENT_KEYS.has(only[0].toLowerCase()) &&
-      typeof only[1] === "string" &&
-      accepts(only[1], requiredProps[0])
-    ) {
-      repaired[requiredProps[0]] = only[1];
-      delete repaired[only[0]];
+  // NOTE: no single-stray-string guessing. A lone undeclared string must not
+  // be promoted into a required argument; the host/model should reject it.
+
+  // Drop anything the tool did not declare (when the schema declares
+  // properties): undeclared keys pass host validation inconsistently and can
+  // be smuggled intent/wrapper residue.
+  if (declaredProps.length > 0) {
+    for (const key of Object.keys(repaired)) {
+      if (!declaredSet.has(key)) delete repaired[key];
     }
   }
 
@@ -392,7 +392,12 @@ export function coerceToolInput(raw: unknown, toolName?: string, schema?: unknow
 
 export function sanitizeToolCallId(id: string): string {
   const head = id.includes("|") ? id.split("|")[0] : id;
-  return head.length > 64 ? head.slice(0, 64) : head;
+  if (head.length <= 64) return head;
+  // Keep over-long ids distinct: slice + stable hash instead of truncation,
+  // which would collide ids differing only past char 64.
+  let hash = 5381;
+  for (let i = 0; i < head.length; i++) hash = ((hash * 33) ^ head.charCodeAt(i)) >>> 0;
+  return `${head.slice(0, 55)}-${hash.toString(16).padStart(8, "0")}`;
 }
 
 function safeParseJson(raw: unknown): unknown {
@@ -739,7 +744,9 @@ export function parseEventLine(line: string): Record<string, unknown> | undefine
   if (trimmed.length === 0 || trimmed.startsWith(":")) return undefined;
   // Strip optional SSE 'data: ' prefix if present
   const data = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-  if (!data || data === "[DONE]") return undefined;
+  if (!data) return undefined;
+  // SSE-style completion sentinel: treat as a clean stop finish.
+  if (data === "[DONE]") return { type: "finish", finishReason: "stop" };
 
   try {
     const parsed: unknown = JSON.parse(data);
@@ -755,23 +762,46 @@ export function parseEventLine(line: string): Record<string, unknown> | undefine
 /**
  * Parses line-delimited JSON byte stream from /alpha/generate.
  */
+/** Hard caps on gateway NDJSON: a hostile/buggy gateway must not OOM the host process. */
+export const MAX_EVENT_LINE_BYTES = 4 * 1024 * 1024;
+export const MAX_EVENT_STREAM_BYTES = 64 * 1024 * 1024;
+
 export async function* parseEventStream(
   stream: ReadableStream<Uint8Array>
 ): AsyncGenerator<Record<string, unknown>> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let offset = 0;
+  let totalBytes = 0;
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      buffer += done ? "" : decoder.decode(value, { stream: true });
+      if (!done && value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_EVENT_STREAM_BYTES) {
+          throw new Error("Command Code gateway stream exceeded maximum size");
+        }
+      }
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       let newlineIndex: number;
-      while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, newlineIndex);
-        buffer = buffer.slice(newlineIndex + 1);
+      while ((newlineIndex = buffer.indexOf("\n", offset)) !== -1) {
+        if (newlineIndex - offset > MAX_EVENT_LINE_BYTES) {
+          throw new Error("Command Code gateway event line exceeded maximum size");
+        }
+        const line = buffer.slice(offset, newlineIndex);
+        offset = newlineIndex + 1;
         const event = parseEventLine(line);
         if (event !== undefined) yield event;
+      }
+      if (buffer.length - offset > MAX_EVENT_LINE_BYTES) {
+        throw new Error("Command Code gateway event line exceeded maximum size");
+      }
+      // Compact consumed prefix once per chunk (avoids O(n²) re-slicing per line).
+      if (offset > 0) {
+        buffer = buffer.slice(offset);
+        offset = 0;
       }
       if (done) {
         if (buffer.trim().length > 0) {
@@ -782,8 +812,25 @@ export async function* parseEventStream(
       }
     }
   } finally {
+    // Cancel the underlying body on every exit path (normal, error, and
+    // early consumer return) so the gateway stops generating/billing into a
+    // dead pipe; releaseLock alone leaks the socket.
+    try {
+      await reader.cancel();
+    } catch {
+      // already closed/errored
+    }
     reader.releaseLock();
   }
+}
+
+/**
+ * Bounds untrusted error text before it is persisted/displayed: strips C0/C1
+ * control characters (incl. ANSI escapes) and caps length. Applied on every
+ * gateway error path, not just the plain-text fallback.
+ */
+export function sanitizeErrorText(text: string, maxLength = 1000): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, maxLength);
 }
 
 export function gatewayErrorDetail(body: string): string {
@@ -793,18 +840,18 @@ export function gatewayErrorDetail(body: string): string {
     const parsed: unknown = JSON.parse(trimmed);
     if (isRecord(parsed)) {
       const err = parsed.error;
-      if (typeof err === "string") return err;
+      if (typeof err === "string") return sanitizeErrorText(err);
       if (isRecord(err)) {
         const msg = (typeof err.message === "string" && err.message.trim().length > 0 ? err.message.trim() : undefined)
           ?? (typeof err.detail === "string" && err.detail.trim().length > 0 ? err.detail.trim() : undefined);
         const code = typeof err.code === "string" && err.code.trim().length > 0 ? err.code.trim() : undefined;
-        if (msg && code) return `${msg} [${code}]`;
-        if (msg) return msg;
-        if (code) return `Error code: ${code}`;
+        if (msg && code) return sanitizeErrorText(`${msg} [${code}]`);
+        if (msg) return sanitizeErrorText(msg);
+        if (code) return sanitizeErrorText(`Error code: ${code}`);
       }
     }
   } catch {
     // Plain text or HTML
   }
-  return trimmed.slice(0, 1000);
+  return sanitizeErrorText(trimmed);
 }

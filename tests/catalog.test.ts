@@ -203,4 +203,27 @@ describe("catalog", () => {
 
     expect(preferredCompactionModelId(fixture)).toBe("flat-winner");
   });
+
+  test("registerCatalogModels prunes models and aliases from the previous registration", () => {
+    const ghost: CommandCodeGoModel = {
+      id: "ghost-model",
+      wireId: "vendor/ghost-model",
+      aliases: ["ghost-preview"],
+      name: "Ghost",
+      contextWindow: 1_000_000,
+      maxTokens: 200_000,
+      reasoning: true,
+      input: ["text"],
+      toolCall: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const replacement: CommandCodeGoModel = { ...ghost, id: "replacement-model", wireId: "vendor/replacement-model", aliases: undefined };
+    registerCatalogModels([ghost]);
+    expect(hasCatalogModel("ghost-model")).toBe(true);
+    registerCatalogModels([replacement]);
+    expect(hasCatalogModel("ghost-model")).toBe(false);
+    expect(hasCatalogModel("ghost-preview")).toBe(false);
+    expect(toWireModelId("ghost-model")).toBe("ghost-model");
+    expect(hasCatalogModel("replacement-model")).toBe(true);
+  });
 });

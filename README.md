@@ -31,6 +31,8 @@ irm https://raw.githubusercontent.com/trefeon/pi-commandcode-go-provider/main/sc
 curl -fsSL https://raw.githubusercontent.com/trefeon/pi-commandcode-go-provider/main/scripts/install.sh | bash
 ```
 
+The installer checks out a pinned version tag (latest semver tag, or `COMMANDCODE_GO_INSTALL_REF=<tag-or-sha>` to choose one) rather than floating `main`, verifies any existing checkout's remote is this repository, refuses symlinked target paths, and runs git with hooks/fsmonitor disabled. Restart OMP/Pi afterwards so the loader picks up the extension.
+
 ### Manual Installation
 Clone the repository into your OMP extensions folder:
 ```bash
@@ -49,7 +51,7 @@ export default extension;
 Both the Go-plan model catalog (`GET https://api.commandcode.ai/provider/v1/models?view=client`, matching [commandcode.ai/docs/plans/go](https://commandcode.ai/docs/plans/go) 1:1 with visible `minimumPlan=individual-go` rows only) and the `x-command-code-version` header (latest `command-code` on npm) stay up to date **automatically at runtime** with no scheduled repo bot required:
 
 1. **Cold-Start Live Bootstrap:** On a fresh install (no local cache yet), extension startup fetches the live Go-plan catalog and latest npm CLI version within a bounded 2.5s budget before registering the provider, falling back smoothly to the bundled offline seed (`src/generated-catalog.ts`) if offline.
-2. **Background Sync on Session Start:** Every session start refreshes the CLI version header (6h cache) and Go-plan catalog (6h cache) in the background, pushing added, updated, or pruned models straight into the host's live model registry (`registerProvider` + OMP's `refreshDiscoverableProviders`) without requiring a restart, and fast-forwards git checkouts (skipped if dirty; set `COMMANDCODE_GO_AUTO_UPDATE=0` to disable git pull).
+2. **Background Sync on Session Start:** Every session start refreshes the CLI version header (6h cache) and Go-plan catalog (6h cache) in the background, pushing added, updated, or pruned models straight into the host's live model registry (`registerProvider` + OMP's `refreshDiscoverableProviders`) without requiring a restart, and, only when the `COMMANDCODE_GO_AUTO_UPDATE=1` opt-in is set, fast-forwards the git checkout from its expected GitHub remote (skipped if dirty).
 3. **Request-Time Self-Healing:** If a request targets a newly launched model not yet in cache, the provider automatically refreshes the live catalog before sending. If the gateway ever rejects a stale CLI version header or renamed wire model ID, the provider refreshes from npm / upstream and retries once automatically.
 4. **Host-Driven & Manual Refresh:** OMP (`omp models refresh`, F5 in `/model`, or SQLite TTL expiry) invokes `fetchDynamicModels`, and Pi invokes `refreshModels`. Inside a session, run `/commandcode-go-refresh` or `/commandcode-go-update` to force an immediate live sync.
 
@@ -57,7 +59,7 @@ Both the Go-plan model catalog (`GET https://api.commandcode.ai/provider/v1/mode
 
 ## Coexistence with OMP's built-in `commandcode` provider
 
-This extension registers its own provider id `commandcode-go` (API `commandcode-go`), so models, `/model` refs, and streaming never touch the built-in `commandcode` provider (`/provider/v1/*`, Provider-plan keys). The only shared surface is `/usage`: by default the plugin overrides the built-in `commandcode` usage fetcher to add the monthly limit. Set `COMMANDCODE_GO_BUILTIN_USAGE=0` to leave the built-in fetcher untouched. API-key lookup reads the same `COMMANDCODE_API_KEY` sources, so one key serves both.
+This extension registers its own provider id `commandcode-go` (API `commandcode-go`), so models, `/model` refs, and streaming never touch the built-in `commandcode` provider (`/provider/v1/*`, Provider-plan keys). The only shared surface is `/usage`: the plugin overrides the built-in `commandcode` usage fetcher to add the monthly limit only when opted in via `COMMANDCODE_GO_BUILTIN_USAGE=1` (off by default; any other value leaves the built-in fetcher untouched). API-key lookup reads the same `COMMANDCODE_API_KEY` sources, so one key serves both.
 
 ---
 
@@ -67,7 +69,7 @@ The provider automatically searches for your API key in the following precedence
 1. Explicit `--api-key` or stream options passed by host
 2. Environment variable: `COMMANDCODE_API_KEY`
 3. Environment variable: `COMMAND_CODE_API_KEY`
-4. Local fixture file: `command-code-go-api-keys` (in current working directory or plugin directory)
+4. Local fixture file: `command-code-go-api-keys` in the **plugin directory only** (never the current working directory — a cloned workspace must not be able to supply credentials)
 5. `~/.commandcode/auth.json`
 6. `~/.pi/agent/auth.json`
 7. `~/.omp/agent/auth.json`
